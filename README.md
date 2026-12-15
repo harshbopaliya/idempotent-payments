@@ -4,19 +4,31 @@ A payment API that **never charges a customer twice**, even when networks fail, 
 lost, clients retry, two requests race, or a handler crashes between charging the card and
 recording the result.
 
-## Results
+## Overview
 
-From `bench/chaos.py`: 150 customers each pay once, the payment processor fails 35% of calls
-(network error, 503, or *charged but the response was lost*), and clients retry up to 5 times
-with the same key.
+Clients that retry a payment after a timeout can charge a customer twice: the first request may
+have reached the processor and charged the card even though the response was lost. This service
+makes every retry safe. A client-supplied `Idempotency-Key` ties retries to one payment, leases
+with fencing tokens handle racing or crashed handlers, and the processor receives a stable key so
+a retry returns the original charge instead of creating a new one.
 
-| Service | Seed | Customers charged | Charged twice or more | Extra charges |
-|---|---|---|---|---|
-| naive (retry on error) | 1 / 2 / 3 | 150/150 | **17 / 18 / 23** | 21 / 21 / 26 |
-| this service | 1 / 2 / 3 | 150/150 | **0 / 0 / 0** | 0 |
+## Features
 
-Each seed makes the same number of processor calls in both services. The difference is that the
-idempotent service's retries are *safe*.
+- Idempotency keys scoped per merchant. A replay returns the stored status and body, with an
+  `Idempotent-Replayed: true` header.
+- Reusing a key with a different request body is rejected with `422`.
+- A concurrent duplicate gets `409` with `Retry-After` straight away. It does not wait for the
+  first request to finish.
+- Leases (30 seconds by default) with fencing tokens. A crashed handler is taken over by the next
+  retry, and a stale handler cannot overwrite the result.
+- A payment state machine (`processing`, `succeeded`, `declined`, `failed`, `unknown`) with
+  transitions enforced in SQL.
+- A reconciler that settles `unknown` and stuck `processing` payments by looking them up at the
+  processor by key.
+- An append-only `payment_attempts` table that records every processor call.
+- Merchant isolation: the same key under two merchants creates two payments, and a merchant cannot
+  read another merchant's payment.
+- HTTP API: `POST /v1/payments` and `GET /v1/payments/{payment_id}`.
 
 ## Three places duplicates come from, three layers
 
@@ -46,8 +58,8 @@ sequenceDiagram
      payment.
    - A completed key **replays** the stored status and body, with an `Idempotent-Replayed: true`
      header.
-   - A concurrent duplicate gets **409** with `Retry-After`. It doesn't wait on a lock, so it
-     never holds a connection.
+   - A concurrent duplicate gets **409** with `Retry-After`. It is returned immediately, without
+     waiting for the first request, so the duplicate never holds a connection open.
 2. **Concurrent or crashed handlers: leases with fencing tokens.**
    - The key row is a 30-second lease. If a handler crashes, its lease expires. The next retry
      *takes over*, raising the fence from 1 to 2, and resumes from the recovery point. The
@@ -82,6 +94,19 @@ stateDiagram-v2
 - State transitions are enforced in SQL (`UPDATE … WHERE status IN (allowed_from)`), so two
   writers can't move a payment through an illegal transition.
 
+### Response codes
+
+| Status | Meaning |
+|---|---|
+| `201` | Payment succeeded (first response, or a replay of it) |
+| `402` | Card declined. Final, and replayed on retry |
+| `202` | Outcome unknown after a timeout. The reconciler settles it |
+| `502` | The PSP was never reached. Not frozen, so a retry with the same key can succeed |
+| `409` | A request with the same key is still in progress. `Retry-After` is set |
+| `422` | The same key was sent with a different request body |
+| `400` | Missing `Idempotency-Key`, or an invalid `amount` or `card` |
+| `404` | Payment not found, or it belongs to another merchant |
+
 ## Schema
 
 ```sql
@@ -91,23 +116,59 @@ payments         id, merchant_id, amount > 0, currency, card_last4, status (CHEC
 payment_attempts payment_id, outcome, detail            -- append-only audit trail of every PSP call
 ```
 
-Each phase runs in a `BEGIN IMMEDIATE` transaction on SQLite in WAL mode. Phase 1 claims the key,
-phase 2 creates the payment, phase 4 records the response. The PSP call is deliberately *outside*
-any transaction: never hold a DB transaction open across a network call. On Postgres the same
-design uses `INSERT … ON CONFLICT DO NOTHING` and conditional `UPDATE`s.
+Phases 1, 2 and 4 each run in a `BEGIN IMMEDIATE` transaction on SQLite in WAL mode: phase 1
+claims the key, phase 2 creates the payment, and phase 4 records the response. The PSP call
+(phase 3) is deliberately *outside* any transaction, so no DB transaction is held open across a
+network call. A Postgres version would use `INSERT … ON CONFLICT DO NOTHING` and conditional
+`UPDATE`s. That is a design option only; it is not implemented in this repo.
 
-## Run it
+## Tech stack
+
+- Python 3.11+, with FastAPI and Uvicorn for the HTTP layer
+- SQLite through the standard-library `sqlite3` module (WAL mode, `BEGIN IMMEDIATE` transactions)
+- pytest and httpx (FastAPI's `TestClient`) for tests, ruff for linting
+- GitHub Actions for CI
+
+## Project structure
+
+```
+src/payretry/
+  api.py          FastAPI app: POST /v1/payments and GET /v1/payments/{payment_id}
+  service.py      PaymentService (keys, leases, fencing, state machine, reconciler) and NaivePaymentService for comparison
+  psp.py          FakePSP: simulated processor with fault injection and idempotent charges
+tests/test_payments.py   the 16 tests
+bench/chaos.py           chaos benchmark: naive vs idempotent service, 3 seeds
+.github/workflows/ci.yml ruff and pytest on every push and pull request
+pyproject.toml           dependencies, dev extras, ruff and pytest settings
+```
+
+## Getting started
+
+Prerequisites: Python 3.11 or newer (CI uses 3.12).
 
 ```bash
 pip install -e ".[dev]"
-pytest                    # 16 tests
-python bench/chaos.py     # the results table
 uvicorn --factory payretry.api:create_app --port 8060
+```
+
+The SQLite file is set by `PAYMENTS_DB` (default `payments.db`). The merchant comes from the
+`X-Merchant-Id` header (default `m_demo`). The HTTP app runs against an in-process fake PSP that
+fails 20% of calls, so it behaves like the chaos benchmark rather than a real processor.
+
+```bash
 curl -X POST localhost:8060/v1/payments -H 'Idempotency-Key: order-1' -H 'content-type: application/json' \
      -d '{"amount": 4999, "currency": "usd", "card": "4242424242424242"}'
 ```
 
-## Tests
+## Testing
+
+```bash
+pytest                    # 16 tests
+ruff check src tests bench
+python bench/chaos.py     # the results table
+```
+
+CI (`.github/workflows/ci.yml`) runs `ruff check src tests bench` and `pytest -q` on Python 3.12.
 
 `pytest` runs 16 tests:
 
@@ -127,3 +188,31 @@ curl -X POST localhost:8060/v1/payments -H 'Idempotency-Key: order-1' -H 'conten
 - **Chaos:** 150 orders with 35% faults, 0 double charges, no payment left unsettled. The naive
   service double-charges under the same conditions.
 - **The HTTP API.**
+
+## Results
+
+From `bench/chaos.py`: 150 customers each pay once, the payment processor fails 35% of calls
+(network error, 503, or *charged but the response was lost*), and clients retry up to 5 times
+with the same key.
+
+| Service | Seed | Customers charged | Charged twice or more | Extra charges |
+|---|---|---|---|---|
+| naive (retry on error) | 1 / 2 / 3 | 150/150 | **17 / 18 / 23** | 21 / 21 / 26 |
+| this service | 1 / 2 / 3 | 150/150 | **0 / 0 / 0** | 0 |
+
+Each seed makes the same number of processor calls in both services. The difference is that the
+idempotent service's retries are *safe*.
+
+## Limitations
+
+- **The processor is simulated.** `FakePSP` models charges, declines and faults in-process. No real
+  card processor is integrated, and the 35% and 20% fault rates are simulated.
+- **SQLite only.** The Postgres design above is not implemented.
+- **No authentication.** The merchant is read from the `X-Merchant-Id` header and trusted as given.
+- **Raw card numbers** are sent in the JSON body. The `payments` table stores only the last four
+  digits.
+- **The benchmark numbers** come from seeded simulation runs, not from a live processor.
+
+## License
+
+MIT, as declared in `pyproject.toml`. The repo has no separate LICENSE file.
